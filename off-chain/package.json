@@ -1,7 +1,7 @@
 {
   "name": "smart-wallet-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard bindings for smart-wallet — importable as a library",
+  "description": "Off-chain Treasury bindings for smart-wallet \u2014 multisig wallet with spend limit, plus ContractsLibrary vesting",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,6 +31,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@contracts-library/meshjs": "^0.1.0",
     "@meshsdk/common": "^1.9.0",
     "@meshsdk/core": "^1.9.0",
     "@meshsdk/core-cst": "^1.9.0",

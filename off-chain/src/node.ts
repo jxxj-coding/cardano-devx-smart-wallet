@@ -1,9 +1,14 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { BlockfrostProvider, MeshWallet, YaciProvider } from "@meshsdk/core";
+import {
+  BlockfrostProvider,
+  KoiosProvider,
+  MeshWallet,
+  YaciProvider,
+} from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
+import { TreasuryContract } from "./contract.js";
 import { YaciProvider as CompatibleYaciProvider } from "./yaci-provider.js";
 
 // Node-only helpers: reading configuration from the environment and wiring up a
@@ -19,37 +24,40 @@ export type Network = keyof typeof NETWORK_IDS;
 // seam — this code never names the tool that wrote it:
 //
 //   • INDEXER_URL set → a local devnet is up (e.g. Yaci DevKit). Use a
-//     YaciProvider against its Blockfrost-compatible API; no Blockfrost project
-//     id is needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
-//   • INDEXER_URL absent → talk to a public provider (Blockfrost), which needs
-//     BLOCKFROST_PROJECT_ID.
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+//     YaciProvider against its Blockfrost-compatible API; no API key needed,
+//     and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
+//   • BLOCKFROST_PROJECT_ID set → Blockfrost with that project id.
+//   • Neither → Koios public API for the configured network. Keyless (an
+//     optional KOIOS_TOKEN raises rate limits), which is what makes
+//     `just frontend` work against preprod with zero setup.
+export type ChainProvider = BlockfrostProvider | KoiosProvider | YaciProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; projectId: string };
+  | { kind: "blockfrost"; projectId: string }
+  | { kind: "koios"; network: Network; token: string };
 
-export type GiftCardEnv = {
+export type TreasuryEnv = {
   network: Network;
   networkId: 0 | 1;
   provider: ProviderConfig;
-  mnemonic: string[];
+  /** Signing wallet words, when MNEMONIC is set. Read-only use needs none. */
+  mnemonic?: string[];
 };
 
 export type EnvResult =
-  | { ok: true; env: GiftCardEnv }
+  | { ok: true; env: TreasuryEnv }
   | { ok: false; missing: string[] };
 
 /**
  * Load configuration from the environment. Reads the given dotenv files (the
- * shared `../.env` for CARDANO_NETWORK + the infrastructure connection details,
- * and the gitignored `.env.local` for secrets) without overriding anything
- * already set in `process.env`.
+ * shared `../.env` for CARDANO_NETWORK + the infrastructure connection
+ * details, and the gitignored `.env.local` for secrets) without overriding
+ * anything already set in `process.env`.
  *
- * Connecting to a local devnet (INDEXER_URL set): requires MNEMONIC.
- * Connecting to Blockfrost (INDEXER_URL absent): requires BLOCKFROST_PROJECT_ID
- * and MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
- * default preview).
+ * CARDANO_NETWORK is optional (preview | preprod | mainnet; default
+ * preprod). MNEMONIC is only required for commands that sign; read-only
+ * commands (status / frontend) work without it.
  */
 export function loadEnv(
   envFiles = ["../.env", ".env.local", ".env"],
@@ -58,28 +66,33 @@ export function loadEnv(
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
+  const network = (process.env.CARDANO_NETWORK ?? "preprod") as Network;
+  const mnemonicRaw = (process.env.MNEMONIC ?? "").trim();
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
 
   const missing: string[] = [];
   if (!(network in NETWORK_IDS))
     missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
 
-  // The connection seam: a local devnet (INDEXER_URL) wins over Blockfrost.
+  // The connection seam: a local devnet (INDEXER_URL) wins, then an explicit
+  // Blockfrost key, then keyless Koios.
   let provider: ProviderConfig;
   if (indexerUrl) {
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
+  } else if ((process.env.BLOCKFROST_PROJECT_ID ?? "").trim()) {
+    provider = {
+      kind: "blockfrost",
+      projectId: process.env.BLOCKFROST_PROJECT_ID!.trim(),
+    };
   } else {
-    const projectId = process.env.BLOCKFROST_PROJECT_ID ?? "";
-    if (!projectId)
-      missing.push("BLOCKFROST_PROJECT_ID (or start a local devnet: INDEXER_URL)");
-    provider = { kind: "blockfrost", projectId };
+    provider = {
+      kind: "koios",
+      network,
+      token: (process.env.KOIOS_TOKEN ?? "").trim(),
+    };
   }
 
-  // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
   if (missing.length > 0) return { ok: false, missing };
 
   return {
@@ -88,7 +101,7 @@ export function loadEnv(
       network,
       networkId: NETWORK_IDS[network],
       provider,
-      mnemonic: mnemonicRaw.trim().split(/\s+/),
+      mnemonic: mnemonicRaw ? mnemonicRaw.split(/\s+/) : undefined,
     },
   };
 }
@@ -101,24 +114,33 @@ export function createProvider(config: ProviderConfig): ChainProvider {
       ? new CompatibleYaciProvider(config.url, config.adminUrl)
       : new CompatibleYaciProvider(config.url);
   }
-  return new BlockfrostProvider(config.projectId);
+  if (config.kind === "blockfrost") {
+    return new BlockfrostProvider(config.projectId);
+  }
+  // Koios names its mainnet instance "api".
+  const koiosNetwork = config.network === "mainnet" ? "api" : config.network;
+  return new KoiosProvider(koiosNetwork, config.token);
 }
 
 /**
- * Wire up a provider (Yaci devnet or Blockfrost, per the environment), a
- * mnemonic-backed MeshWallet, and a GiftCardContract. The contract uses the
- * blueprint bundled at build time. The wallet is initialized and ready to use.
- * Backend convenience; a frontend builds its own BrowserWallet and constructs
- * GiftCardContract directly.
+ * Wire up a provider (per the environment), a mnemonic-backed MeshWallet,
+ * and a TreasuryContract. Throws when no MNEMONIC is configured — signing
+ * commands need one; read-only commands use `createProvider` directly.
  */
-export async function createGiftCardContractFromEnv(options: {
-  env: GiftCardEnv;
+export async function createTreasuryContractFromEnv(options: {
+  env: TreasuryEnv;
 }): Promise<{
-  contract: GiftCardContract;
+  contract: TreasuryContract;
   wallet: MeshWallet;
   provider: ChainProvider;
 }> {
   const { env } = options;
+  if (env.mnemonic === undefined) {
+    throw new Error(
+      "MNEMONIC is not set. Signing commands need a wallet; put MNEMONIC " +
+        "in off-chain/.env.local (see .env.example).",
+    );
+  }
   const provider = createProvider(env.provider);
   const wallet = new MeshWallet({
     networkId: env.networkId,
@@ -128,11 +150,12 @@ export async function createGiftCardContractFromEnv(options: {
   });
   await wallet.init();
 
-  const contract = new GiftCardContract({
+  const contract = new TreasuryContract({
     fetcher: provider,
     submitter: provider,
     wallet,
     networkId: env.networkId,
+    network: env.network,
   });
 
   return { contract, wallet, provider };
@@ -140,7 +163,7 @@ export async function createGiftCardContractFromEnv(options: {
 
 /**
  * On a local Yaci devnet, fund an address from the built-in faucet so a fresh
- * wallet has something to spend. No-op on Blockfrost (use a pre-funded wallet
+ * wallet has something to spend. No-op elsewhere (use a pre-funded wallet
  * there). Requires YACI_ADMIN_URL to have been published to ../.env by the
  * devnet's `just dev`.
  *

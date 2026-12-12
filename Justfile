@@ -33,6 +33,13 @@ test-integration:
     @echo '{{BOLD + CYAN}}▶ devnet · integration test · Yaci DevKit{{NORMAL}}'
     @just -f devnet/Justfile test
 
+# --- Frontend (read-only, preprod by default) ---
+# One command to see the treasury validator, its script address, and —
+# given a treasury UTxO reference — the wallet state and remaining limit.
+# Needs no keys: the default provider is the keyless Koios public API.
+frontend ref="":
+    @just -f off-chain/Justfile frontend {{ref}}
+
 # --- Aggregate tasks ---
 build: build-on-chain build-off-chain
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'

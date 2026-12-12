@@ -1,15 +1,15 @@
 import {
-  builtinByteString,
   BuiltinByteString,
+  ConStr,
+  Data,
   Integer,
   List,
   mConStr0,
   mConStr1,
-  outputReference,
-  stringToHex,
+  PlutusData,
+  resolveSlotNo,
 } from "@meshsdk/common";
 import {
-  Asset,
   deserializeDatum,
   IEvaluator,
   IFetcher,
@@ -19,17 +19,18 @@ import {
   serializePlutusScript,
   UTxO,
 } from "@meshsdk/core";
-import { applyParamsToScript } from "@meshsdk/core-cst";
 
 import { bundledBlueprint } from "./blueprint.generated.js";
 
-// Core, framework-agnostic bindings for the GiftCard contract. This module has
-// no Node-only dependencies (no `fs`), so it is safe to import in a browser
-// frontend as well as a backend. The on-chain blueprint is bundled in at build
-// time from ../blueprint/plutus.json (see scripts/bundle-blueprint.mjs), so the
-// contract always knows its validators — consumers never supply them.
+// Core, framework-agnostic bindings for the Treasury contract: a multisig
+// wallet with a per-period spend limit (see ../../spec/treasury.md). This
+// module has no Node-only dependencies (no `fs`), so it is safe to import in
+// a browser frontend as well as a backend. The on-chain blueprint is bundled
+// in at build time from ../blueprint/plutus.json (see
+// scripts/bundle-blueprint.mjs), so the contract always knows its validator —
+// consumers never supply it.
 
-/** Plutus language version the on-chain validators are compiled to. */
+/** Plutus language version the on-chain validator is compiled to. */
 export const LANGUAGE_VERSION = "V3" as const;
 
 /**
@@ -42,37 +43,33 @@ export type Blueprint = {
   [key: string]: unknown;
 };
 
-/** The two compiled validators the GiftCard flow needs. */
-export type GiftCardValidators = {
-  /** Compiled code of the `gift_card` minting policy. */
-  giftCard: string;
-  /** Compiled code of the `redeem` spending validator. */
-  redeem: string;
+/** Treasury state, mirroring the on-chain `TreasuryDatum`. Times are POSIX ms. */
+export type TreasuryDatum = {
+  /** Hex verification-key hashes allowed to approve spends. */
+  signers: string[];
+  /** How many of `signers` must sign any spend or close. */
+  threshold: number;
+  /** Maximum lovelace that may leave the wallet per window. */
+  limit: bigint;
+  /** Window length in milliseconds. */
+  windowLength: bigint;
+  /** POSIX ms anchor of the current window. */
+  windowStart: bigint;
+  /** Lovelace already spent inside the current window. */
+  spent: bigint;
 };
 
-/** A reference to the seed UTxO that parameterises a gift card. */
-export type SeedUtxo = {
-  txHash: string;
-  outputIndex: number;
-};
-
-/**
- * The parameterised scripts and derived identifiers for a single gift card.
- * Useful on a frontend to display the policy id / script address without
- * building a transaction.
- */
-export type GiftCardScripts = {
-  giftCardScript: string;
-  policyId: string;
-  redeemScript: string;
-  redeemAddress: string;
-  /** The full asset unit (policy id + hex token name) of the gift-card token. */
-  unit: string;
+/** Configuration for creating a treasury (everything except the accounting). */
+export type TreasuryConfig = {
+  signers: string[];
+  threshold: number;
+  limit: bigint;
+  windowLength: bigint;
 };
 
 // Aiken prefixes validator titles with their module name, e.g.
-// "giftcard.gift_card.mint". We match on the "<validator>.<purpose>" suffix so
-// the lookup is independent of the module (file) name.
+// "treasury.treasury.spend". We match on the "<validator>.<purpose>" suffix
+// so the lookup is independent of the module (file) name.
 export function findValidator(blueprint: Blueprint, suffix: string): string {
   const validator = blueprint.validators.find(
     (v) => v.title === suffix || v.title.endsWith(`.${suffix}`),
@@ -86,14 +83,6 @@ export function findValidator(blueprint: Blueprint, suffix: string): string {
   return validator.compiledCode;
 }
 
-/** Pull the gift_card (mint) and redeem (spend) validators out of a blueprint. */
-export function getGiftCardValidators(blueprint: Blueprint): GiftCardValidators {
-  return {
-    giftCard: findValidator(blueprint, "gift_card.mint"),
-    redeem: findValidator(blueprint, "redeem.spend"),
-  };
-}
-
 /** The blueprint inlined at build time, or null if none was bundled. */
 export { bundledBlueprint };
 
@@ -103,19 +92,127 @@ export function hasBundledBlueprint(): boolean {
 }
 
 /**
- * The GiftCard validators bundled at build time. Throws if none was bundled —
- * build the on-chain component and run the off-chain `just build`, or pass
- * `validators` to the contract explicitly.
+ * The compiled treasury validator bundled at build time. Throws if none was
+ * bundled — build the on-chain component and run the off-chain `just build`.
  */
-export function getBundledValidators(): GiftCardValidators {
+export function getBundledTreasuryScript(): string {
   if (bundledBlueprint === null) {
     throw new Error(
-      "No blueprint was bundled into this build. Build the on-chain component " +
-        "(its `just build` writes ../blueprint/plutus.json), then run the " +
-        "off-chain `just build`; or pass `validators` to GiftCardContract.",
+      "No blueprint was bundled into this build. Build the on-chain " +
+        "component (its `just build` writes ../blueprint/plutus.json), then " +
+        "run the off-chain `just build`.",
     );
   }
-  return getGiftCardValidators(bundledBlueprint);
+  return findValidator(bundledBlueprint, "treasury.spend");
+}
+
+/**
+ * Encode a treasury datum as Mesh `Data` (the form txOutInlineDatumValue
+ * accepts): constructor 0, fields [signers, threshold, limit,
+ * window_length, window_start, spent]; byte strings hex, integers bigint.
+ */
+export function datumToData(datum: TreasuryDatum): Data {
+  return {
+    alternative: 0,
+    fields: [
+      datum.signers,
+      BigInt(datum.threshold),
+      datum.limit,
+      datum.windowLength,
+      datum.windowStart,
+      datum.spent,
+    ],
+  };
+}
+
+/** Decode Plutus Data back into a treasury datum. Throws on a shape mismatch. */
+export function dataToDatum(data: PlutusData): TreasuryDatum {
+  const conStr = data as ConStr;
+  if (Number(conStr.constructor) !== 0 || conStr.fields.length !== 6) {
+    throw new Error("Not a TreasuryDatum: expected constructor 0 with 6 fields");
+  }
+  const [signers, threshold, limit, windowLength, windowStart, spent] =
+    conStr.fields as [List, Integer, Integer, Integer, Integer, Integer];
+  return {
+    signers: signers.list.map((s) => (s as BuiltinByteString).bytes),
+    threshold: Number(threshold.int),
+    limit: BigInt(limit.int),
+    windowLength: BigInt(windowLength.int),
+    windowStart: BigInt(windowStart.int),
+    spent: BigInt(spent.int),
+  };
+}
+
+/** Decode the inline datum of a treasury UTxO. */
+export function datumFromUtxo(utxo: UTxO): TreasuryDatum {
+  if (utxo.output.plutusData === undefined) {
+    throw new Error("UTxO has no inline datum — not a treasury UTxO");
+  }
+  return dataToDatum(deserializeDatum<ConStr>(utxo.output.plutusData));
+}
+
+/** Redeemer for a spend of `amount` lovelace. */
+export function spendRedeemer(amount: bigint): Data {
+  return mConStr0([amount]);
+}
+
+/** Redeemer for closing (draining) the wallet. */
+export function closeRedeemer(): Data {
+  return mConStr1([]);
+}
+
+/**
+ * Validate a treasury configuration the way the validator will judge it.
+ * Returns a list of problems; empty means the config is usable. The
+ * validator itself rejects malformed datums at spend time, which would lock
+ * funds until `Close`, so builders refuse to create them.
+ */
+export function validateConfig(config: TreasuryConfig): string[] {
+  const problems: string[] = [];
+  if (config.signers.length === 0) problems.push("at least one signer is required");
+  if (new Set(config.signers).size !== config.signers.length)
+    problems.push("signers must not contain duplicates");
+  for (const signer of config.signers) {
+    if (!/^[0-9a-fA-F]{56}$/.test(signer))
+      problems.push(`signer "${signer}" is not a 28-byte hex key hash`);
+  }
+  if (config.threshold < 1) problems.push("threshold must be at least 1");
+  if (config.threshold > config.signers.length)
+    problems.push("threshold must not exceed the number of signers");
+  if (config.limit <= 0n) problems.push("limit must be positive");
+  if (config.windowLength <= 0n) problems.push("windowLength must be positive");
+  return problems;
+}
+
+/**
+ * Roll the accounting window forward to `nowMs`, mirroring the validator:
+ * whole elapsed windows reset the spent amount and move the anchor.
+ */
+export function rollWindow(
+  datum: TreasuryDatum,
+  nowMs: bigint,
+): { windowStart: bigint; spentBefore: bigint; windowEnd: bigint } {
+  if (nowMs < datum.windowStart) {
+    return {
+      windowStart: datum.windowStart,
+      spentBefore: datum.spent,
+      windowEnd: datum.windowStart + datum.windowLength,
+    };
+  }
+  const elapsed = (nowMs - datum.windowStart) / datum.windowLength;
+  const windowStart = datum.windowStart + elapsed * datum.windowLength;
+  return {
+    windowStart,
+    spentBefore: elapsed > 0n ? 0n : datum.spent,
+    windowEnd: windowStart + datum.windowLength,
+  };
+}
+
+/** Lovelace that may still leave the wallet in the current window. */
+export function remainingLimit(datum: TreasuryDatum, nowMs: bigint): bigint {
+  const { spentBefore } = rollWindow(datum, nowMs);
+  const remaining = datum.limit - spentBefore;
+  return remaining > 0n ? remaining : 0n;
 }
 
 /**
@@ -123,7 +220,7 @@ export function getBundledValidators(): GiftCardValidators {
  * BrowserWallet (frontend) satisfy this structurally, so the library is not
  * tied to a particular wallet implementation.
  */
-export interface GiftCardWallet {
+export interface TreasuryWallet {
   getUtxos(): Promise<UTxO[]>;
   getCollateral(): Promise<UTxO[]>;
   getChangeAddress(): Promise<string>;
@@ -131,53 +228,52 @@ export interface GiftCardWallet {
   submitTx(tx: string): Promise<string>;
 }
 
-export type GiftCardContractInput = {
-  /** Reads chain state (UTxOs). A provider such as BlockfrostProvider works. */
+export type TreasuryContractInput = {
+  /** Reads chain state (UTxOs). A provider such as KoiosProvider works. */
   fetcher: IFetcher;
-  /** Submits signed transactions. A provider such as BlockfrostProvider works. */
+  /** Submits signed transactions. */
   submitter: ISubmitter;
   /**
-   * Computes Plutus script execution units for the transaction. Required for
-   * the on-chain scripts to balance correctly — providers such as
-   * BlockfrostProvider and YaciProvider implement this. Defaults to the
-   * `submitter` when it also implements `IEvaluator` (both providers do).
+   * Computes Plutus script execution units. Required for the on-chain script
+   * to balance correctly. Defaults to the `submitter` when it also
+   * implements `IEvaluator` (Koios/Blockfrost/Yaci providers do).
    */
   evaluator?: IEvaluator;
-  /** The wallet that funds, signs, and submits. */
-  wallet: GiftCardWallet;
+  /** The wallet that funds creation and provides collateral. */
+  wallet: TreasuryWallet;
   /** 0 for testnets (preview/preprod), 1 for mainnet. */
   networkId: number;
+  /** Network name for slot conversion ("preview" | "preprod" | "mainnet"). */
+  network: "preview" | "preprod" | "mainnet";
 };
 
-export class GiftCardContract {
+export class TreasuryContract {
   private readonly fetcher: IFetcher;
   private readonly submitter: ISubmitter;
   private readonly evaluator?: IEvaluator;
-  private readonly wallet: GiftCardWallet;
+  private readonly wallet: TreasuryWallet;
   private readonly networkId: number;
-  private readonly giftCardCompiledCode: string;
-  private readonly redeemCompiledCode: string;
+  private readonly network: "preview" | "preprod" | "mainnet";
+  private readonly compiledCode: string;
 
-  constructor(input: GiftCardContractInput) {
+  constructor(input: TreasuryContractInput) {
     this.fetcher = input.fetcher;
     this.submitter = input.submitter;
-    // Fall back to the submitter as evaluator (BlockfrostProvider / YaciProvider
-    // implement IEvaluator), so Plutus ex-units are computed without extra wiring.
     this.evaluator =
       input.evaluator ??
       (input.submitter != null &&
-      typeof (input.submitter as { evaluateTx?: unknown }).evaluateTx === "function"
+      typeof (input.submitter as { evaluateTx?: unknown }).evaluateTx ===
+        "function"
         ? (input.submitter as unknown as IEvaluator)
         : undefined);
     this.wallet = input.wallet;
     this.networkId = input.networkId;
-    const validators = getBundledValidators();
-    this.giftCardCompiledCode = validators.giftCard;
-    this.redeemCompiledCode = validators.redeem;
+    this.network = input.network;
+    this.compiledCode = getBundledTreasuryScript();
   }
 
   /** A fresh transaction builder. One builder builds one transaction. */
-  private async newTxBuilder(): Promise<MeshTxBuilder> {
+  async newTxBuilder(): Promise<MeshTxBuilder> {
     // The script-integrity hash must use this chain's current cost models.
     // Fetch explicitly so a provider failure cannot silently fall back to
     // SDK constants that may disagree with the active protocol parameters.
@@ -191,53 +287,18 @@ export class GiftCardContract {
     return builder;
   }
 
-  /** Apply the (token name, seed UTxO) parameters to the one-shot mint policy. */
-  private giftCardCbor(
-    tokenNameHex: string,
-    utxoTxHash: string,
-    utxoTxId: number,
-  ): string {
-    return applyParamsToScript(
-      this.giftCardCompiledCode,
-      [builtinByteString(tokenNameHex), outputReference(utxoTxHash, utxoTxId)],
-      "JSON",
-    );
+  /** Script hash of the treasury validator (same for every wallet). */
+  scriptHash(): string {
+    return resolveScriptHash(this.compiledCode, LANGUAGE_VERSION);
   }
 
-  /** Apply the (token name, policy id) parameters to the redeem spend script. */
-  private redeemCbor(tokenNameHex: string, policyId: string): string {
-    return applyParamsToScript(this.redeemCompiledCode, [tokenNameHex, policyId]);
-  }
-
-  private getScriptAddress(scriptCbor: string): string {
+  /** Bech32 script address holding treasury UTxOs on this network. */
+  scriptAddress(): string {
     return serializePlutusScript(
-      { code: scriptCbor, version: LANGUAGE_VERSION },
+      { code: this.compiledCode, version: LANGUAGE_VERSION },
       undefined,
       this.networkId,
     ).address;
-  }
-
-  /**
-   * Derive the parameterised scripts, policy id, and redeem address for a gift
-   * card seeded by `seedUtxo`. Pure: no wallet or network access, so it is safe
-   * to call from a frontend to preview an address.
-   */
-  getScripts(tokenName: string, seedUtxo: SeedUtxo): GiftCardScripts {
-    const tokenNameHex = stringToHex(tokenName);
-    const giftCardScript = this.giftCardCbor(
-      tokenNameHex,
-      seedUtxo.txHash,
-      seedUtxo.outputIndex,
-    );
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-    return {
-      giftCardScript,
-      policyId,
-      redeemScript,
-      redeemAddress: this.getScriptAddress(redeemScript),
-      unit: policyId + tokenNameHex,
-    };
   }
 
   private async getWalletInfoForTx(): Promise<{
@@ -255,92 +316,35 @@ export class GiftCardContract {
   }
 
   /**
-   * Build a transaction that mints a unique gift-card token and locks
-   * `giftValue` at the redeem script address. Returns the UNSIGNED transaction
-   * hex — sign and submit it with `signAndSubmit`, a browser wallet, or your
-   * own signer.
+   * Build a transaction creating a treasury: locks `lovelace` at the script
+   * address under a fresh datum. The window anchor is set one minute in the
+   * past so the first spend's validity start is never before it. Returns the
+   * UNSIGNED transaction hex.
    */
-  createGiftCard = async (
-    tokenName: string,
-    giftValue: Asset[],
+  createTreasury = async (
+    lovelace: bigint,
+    config: TreasuryConfig,
+    nowMs: bigint = BigInt(Date.now()),
   ): Promise<string> => {
+    const problems = validateConfig(config);
+    if (problems.length > 0) {
+      throw new Error(`Invalid treasury config: ${problems.join("; ")}`);
+    }
+    if (lovelace <= 0n) throw new Error("lovelace must be positive");
+
+    const datum: TreasuryDatum = {
+      ...config,
+      windowStart: nowMs - 60_000n,
+      spent: 0n,
+    };
+
     const { utxos, walletAddress, collateral } = await this.getWalletInfoForTx();
-    const tokenNameHex = stringToHex(tokenName);
-    const firstUtxo = utxos[0];
-    if (firstUtxo === undefined) throw new Error("No UTxOs available");
-    const remainingUtxos = utxos.slice(1);
-
-    const { giftCardScript, policyId, redeemAddress, unit } = this.getScripts(
-      tokenName,
-      firstUtxo.input,
-    );
-
     const builder = await this.newTxBuilder();
-    const tx = await builder
-      .txIn(
-        firstUtxo.input.txHash,
-        firstUtxo.input.outputIndex,
-        firstUtxo.output.amount,
-        firstUtxo.output.address,
-      )
-      .mintPlutusScript(LANGUAGE_VERSION)
-      .mint("1", policyId, tokenNameHex)
-      .mintingScript(giftCardScript)
-      .mintRedeemerValue(mConStr0([]))
-      .txOut(redeemAddress, [...giftValue, { unit, quantity: "1" }])
-      .txOutInlineDatumValue([
-        firstUtxo.input.txHash,
-        firstUtxo.input.outputIndex,
-        tokenNameHex,
+    return builder
+      .txOut(this.scriptAddress(), [
+        { unit: "lovelace", quantity: lovelace.toString() },
       ])
-      .changeAddress(walletAddress)
-      .txInCollateral(
-        collateral.input.txHash,
-        collateral.input.outputIndex,
-        collateral.output.amount,
-        collateral.output.address,
-      )
-      .selectUtxosFrom(remainingUtxos)
-      .complete();
-
-    return tx;
-  };
-
-  /**
-   * Build a transaction that burns a gift-card token and releases the locked
-   * assets to the redeemer. `giftCardUtxo` is the UTxO sitting at the redeem
-   * script address (see `getGiftCardUtxo`). Returns the UNSIGNED transaction hex.
-   */
-  redeemGiftCard = async (giftCardUtxo: UTxO): Promise<string> => {
-    const { utxos, walletAddress, collateral } = await this.getWalletInfoForTx();
-
-    const inlineDatum = deserializeDatum<List>(
-      giftCardUtxo.output.plutusData!,
-    ).list;
-    const paramTxHash = (inlineDatum[0] as BuiltinByteString).bytes;
-    const paramTxId = (inlineDatum[1] as Integer).int as number;
-    const tokenNameHex = (inlineDatum[2] as BuiltinByteString).bytes;
-
-    const giftCardScript = this.giftCardCbor(tokenNameHex, paramTxHash, paramTxId);
-    const policyId = resolveScriptHash(giftCardScript, LANGUAGE_VERSION);
-    const redeemScript = this.redeemCbor(tokenNameHex, policyId);
-
-    const builder = await this.newTxBuilder();
-    const tx = await builder
-      .spendingPlutusScript(LANGUAGE_VERSION)
-      .txIn(
-        giftCardUtxo.input.txHash,
-        giftCardUtxo.input.outputIndex,
-        giftCardUtxo.output.amount,
-        giftCardUtxo.output.address,
-      )
-      .spendingReferenceTxInInlineDatumPresent()
-      .spendingReferenceTxInRedeemerValue("")
-      .txInScript(redeemScript)
-      .mintPlutusScript(LANGUAGE_VERSION)
-      .mint("-1", policyId, tokenNameHex)
-      .mintingScript(giftCardScript)
-      .mintRedeemerValue(mConStr1([]))
+      .txOutInlineDatumValue(datumToData(datum))
       .changeAddress(walletAddress)
       .txInCollateral(
         collateral.input.txHash,
@@ -350,22 +354,160 @@ export class GiftCardContract {
       )
       .selectUtxosFrom(utxos)
       .complete();
-
-    return tx;
   };
 
   /**
-   * Find the gift-card UTxO produced by a `createGiftCard` transaction: the
-   * output carrying an inline datum (the one locked at the redeem address).
+   * Build a spend transaction: pays `amount` lovelace from the treasury UTxO
+   * to `recipientAddress` and returns the remainder under the updated datum.
+   * `approvingSigners` are the key hashes that will sign; the validator
+   * requires at least `threshold` of the datum signers among them. Each
+   * approving signer must sign the returned unsigned transaction (partial
+   * signing) before submission. Throws before building if the amount exceeds
+   * the remaining window limit or the balance.
    */
-  getGiftCardUtxo = async (txHash: string): Promise<UTxO | undefined> => {
-    const utxos = await this.fetcher.fetchUTxOs(txHash);
-    return utxos.find((u) => u.output.plutusData !== undefined);
+  spendTreasury = async (params: {
+    treasuryUtxo: UTxO;
+    amount: bigint;
+    recipientAddress: string;
+    approvingSigners: string[];
+    nowMs?: bigint;
+  }): Promise<string> => {
+    const nowMs = params.nowMs ?? BigInt(Date.now());
+    const datum = datumFromUtxo(params.treasuryUtxo);
+    const balance = BigInt(
+      params.treasuryUtxo.output.amount.find((a) => a.unit === "lovelace")
+        ?.quantity ?? "0",
+    );
+    const { windowStart, spentBefore, windowEnd } = rollWindow(datum, nowMs);
+
+    if (params.amount <= 0n) throw new Error("amount must be positive");
+    if (params.amount >= balance)
+      throw new Error(
+        `amount ${params.amount} must be less than the treasury balance ${balance} (use close to drain)`,
+      );
+    if (spentBefore + params.amount > datum.limit) {
+      throw new Error(
+        `amount ${params.amount} exceeds the remaining window limit ` +
+          `${datum.limit - spentBefore} of ${datum.limit} lovelace`,
+      );
+    }
+    const approving = params.approvingSigners.filter((s) =>
+      datum.signers.includes(s),
+    );
+    if (approving.length < datum.threshold) {
+      throw new Error(
+        `need at least ${datum.threshold} approving signers from the datum, got ${approving.length}`,
+      );
+    }
+
+    const nextDatum: TreasuryDatum = {
+      ...datum,
+      windowStart,
+      spent: spentBefore + params.amount,
+    };
+
+    const { utxos, walletAddress, collateral } = await this.getWalletInfoForTx();
+    const builder = await this.newTxBuilder();
+    builder
+      .spendingPlutusScript(LANGUAGE_VERSION)
+      .txIn(
+        params.treasuryUtxo.input.txHash,
+        params.treasuryUtxo.input.outputIndex,
+        params.treasuryUtxo.output.amount,
+        params.treasuryUtxo.output.address,
+      )
+      .spendingReferenceTxInInlineDatumPresent()
+      .spendingReferenceTxInRedeemerValue(spendRedeemer(params.amount))
+      .txInScript(this.compiledCode)
+      .txOut(params.recipientAddress, [
+        { unit: "lovelace", quantity: params.amount.toString() },
+      ])
+      .txOut(this.scriptAddress(), [
+        { unit: "lovelace", quantity: (balance - params.amount).toString() },
+      ])
+      .txOutInlineDatumValue(datumToData(nextDatum))
+      // Bounded validity inside the accounting window, as the validator
+      // requires: start no earlier than the window anchor, end by window end.
+      .invalidBefore(
+        Number(
+          resolveSlotNo(
+            this.network,
+            Number(nowMs > windowStart ? nowMs : windowStart),
+          ),
+        ),
+      )
+      .invalidHereafter(Number(resolveSlotNo(this.network, Number(windowEnd))))
+      .changeAddress(walletAddress)
+      .txInCollateral(
+        collateral.input.txHash,
+        collateral.input.outputIndex,
+        collateral.output.amount,
+        collateral.output.address,
+      )
+      .selectUtxosFrom(utxos);
+    for (const signer of approving) builder.requiredSignerHash(signer);
+    return builder.complete();
   };
 
-  /** Sign an unsigned transaction with the wallet and submit it. Returns the tx hash. */
+  /**
+   * Build a close transaction draining the treasury UTxO to
+   * `destinationAddress` (minus the transaction fee). Needs threshold
+   * signatures, like a spend, but ignores the spend limit.
+   */
+  closeTreasury = async (params: {
+    treasuryUtxo: UTxO;
+    destinationAddress: string;
+    approvingSigners: string[];
+  }): Promise<string> => {
+    const datum = datumFromUtxo(params.treasuryUtxo);
+    const approving = params.approvingSigners.filter((s) =>
+      datum.signers.includes(s),
+    );
+    if (approving.length < datum.threshold) {
+      throw new Error(
+        `need at least ${datum.threshold} approving signers from the datum, got ${approving.length}`,
+      );
+    }
+
+    const { utxos, collateral } = await this.getWalletInfoForTx();
+    const builder = await this.newTxBuilder();
+    builder
+      .spendingPlutusScript(LANGUAGE_VERSION)
+      .txIn(
+        params.treasuryUtxo.input.txHash,
+        params.treasuryUtxo.input.outputIndex,
+        params.treasuryUtxo.output.amount,
+        params.treasuryUtxo.output.address,
+      )
+      .spendingReferenceTxInInlineDatumPresent()
+      .spendingReferenceTxInRedeemerValue(closeRedeemer())
+      .txInScript(this.compiledCode)
+      .changeAddress(params.destinationAddress)
+      .txInCollateral(
+        collateral.input.txHash,
+        collateral.input.outputIndex,
+        collateral.output.amount,
+        collateral.output.address,
+      )
+      .selectUtxosFrom(utxos);
+    for (const signer of approving) builder.requiredSignerHash(signer);
+    return builder.complete();
+  };
+
+  /** Find the treasury UTxO produced by a create/spend transaction. */
+  getTreasuryUtxo = async (txHash: string): Promise<UTxO | undefined> => {
+    const utxos = await this.fetcher.fetchUTxOs(txHash);
+    const address = this.scriptAddress();
+    return utxos.find((u) => u.output.address === address);
+  };
+
+  /**
+   * Sign an unsigned transaction with the wallet and submit it. For a
+   * threshold above 1, collect the other signers' partial signatures on the
+   * same transaction hex first, then submit the fully signed transaction.
+   */
   signAndSubmit = async (unsignedTx: string): Promise<string> => {
-    const signedTx = await this.wallet.signTx(unsignedTx);
+    const signedTx = await this.wallet.signTx(unsignedTx, true);
     return this.submitter.submitTx(signedTx);
   };
 }

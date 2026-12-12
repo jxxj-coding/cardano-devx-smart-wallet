@@ -1,4 +1,4 @@
-# Off-chain component (MeshJS) — GiftCard
+# Off-chain component (MeshJS) — Treasury
 # Part of smart-wallet
 
 # Install dependencies only when needed — node_modules is missing, or
@@ -20,16 +20,31 @@ test: _install
 dev: _install
     npm run start
 
-# Create a gift card: mint a token and lock <lovelace> at the script address.
-# Submits to the local devnet if one is running (INDEXER_URL in ../.env), else
-# to Blockfrost (needs BLOCKFROST_PROJECT_ID). Needs MNEMONIC either way — see
-# .env.example.
-create token lovelace: _install
-    npx tsx src/cli.ts create {{token}} {{lovelace}}
+# Read-only status against the configured network (preprod by default).
+# Optionally pass a treasury UTxO reference to see its state.
+frontend ref="": _install
+    npx tsx src/cli.ts status {{ref}}
 
-# Redeem the gift card produced by the create transaction <txhash>.
-redeem txhash: _install
-    npx tsx src/cli.ts redeem {{txhash}}
+# Show the configured wallet's address and payment key hash (a signer id).
+wallet: _install
+    npx tsx src/cli.ts wallet
+
+# Create a treasury: lock <lovelace> under <threshold>-of-signers approval
+# with a <limitLovelace> per <windowDays> spend limit.
+create lovelace threshold limit window_days signers: _install
+    npx tsx src/cli.ts create {{lovelace}} {{threshold}} {{limit}} {{window_days}} {{signers}}
+
+# Spend from a treasury UTxO within its window limit.
+spend ref amount recipient approvers: _install
+    npx tsx src/cli.ts spend {{ref}} {{amount}} {{recipient}} {{approvers}}
+
+# Close (drain) a treasury UTxO.
+close ref destination approvers: _install
+    npx tsx src/cli.ts close {{ref}} {{destination}} {{approvers}}
+
+# Lock a contributor payout into ContractsLibrary linear vesting.
+vest beneficiary lovelace start_in_days duration_days: _install
+    npx tsx src/cli.ts vest {{beneficiary}} {{lovelace}} {{start_in_days}} {{duration_days}}
 
 clean:
     @rm -rf node_modules dist

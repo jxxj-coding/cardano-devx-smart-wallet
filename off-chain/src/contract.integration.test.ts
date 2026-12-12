@@ -1,23 +1,28 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet } from "@meshsdk/core";
+import { deserializeAddress, MeshWallet } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
-import { GiftCardContract, hasBundledBlueprint } from "./contract.js";
+import {
+  datumFromUtxo,
+  hasBundledBlueprint,
+  TreasuryContract,
+} from "./contract.js";
 import { YaciProvider } from "./yaci-provider.js";
 
-// End-to-end integration test: a full mint→lock→redeem round-trip against a
-// real local devnet (Yaci DevKit). It is gated so it runs ONLY when a devnet is
-// available and the on-chain blueprint has been built:
+// End-to-end integration test: a treasury create → spend → close round-trip
+// against a real local devnet (Yaci DevKit). It is gated so it runs ONLY
+// when a devnet is available and the on-chain blueprint has been built:
 //
-//   • INDEXER_URL — written to ../.env by `just -f test/Justfile dev`, or
-//     exported by the testing component's ephemeral `just test`.
+//   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
+//     exported by the devnet component's ephemeral `just test`.
 //   • a bundled blueprint — produced by the on-chain `just build`.
 //
-// Otherwise it skips, so `just test` stays green with no devnet. This file ends
-// in `.test.ts`, so it is excluded from the library build (tsconfig) and never
-// reaches the importable package — only the unit-tested `contract.ts` does.
+// Otherwise it skips, so `just test` stays green with no devnet. This file
+// ends in `.test.ts`, so it is excluded from the library build (tsconfig)
+// and never reaches the importable package — only the unit-tested
+// `contract.ts` does.
 
 for (const path of ["../.env", ".env.local", ".env"]) {
   if (existsSync(path)) loadDotenv({ path, override: false });
@@ -29,14 +34,14 @@ const canRun = indexerUrl !== "" && hasBundledBlueprint();
 
 // When set (by the end-to-end CI smoke test), a skip is a failure — but only
 // once a devnet is actually live (INDEXER_URL set). The top-level `just test`
-// also runs this suite standalone with no devnet (blank INDEXER_URL) before the
-// devnet phase; that skip is expected and must stay green. So strict mode fails
-// only when the devnet is up yet the round-trip still can't run (e.g. the
-// on-chain blueprint wasn't bundled) — a real, actionable breakage.
+// also runs this suite standalone with no devnet (blank INDEXER_URL) before
+// the devnet phase; that skip is expected and must stay green. So strict mode
+// fails only when the devnet is up yet the round-trip still can't run (e.g.
+// the on-chain blueprint wasn't bundled) — a real, actionable breakage.
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("GiftCard round-trip on a Yaci devnet", () => {
+  describe("Treasury round-trip on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
       throw new Error(
         "Devnet is live but no bundled blueprint — build the on-chain component first.",
@@ -85,12 +90,13 @@ async function confirmed(
   throw new Error(`tx ${txHash} was not confirmed on the devnet in time`);
 }
 
-(canRun ? describe : describe.skip)("GiftCard round-trip on a Yaci devnet", () => {
-  it("mints + locks a gift card, then redeems it", async () => {
+(canRun ? describe : describe.skip)("Treasury round-trip on a Yaci devnet", () => {
+  it("creates a treasury, spends within the limit, then closes it", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
 
-    // A fresh throwaway wallet — no seed phrase needed, the devnet faucet funds
-    // it. (brew() returns the mnemonic words; tolerate string or string[].)
+    // A fresh throwaway wallet — no seed phrase needed, the devnet faucet
+    // funds it. (brew() returns the mnemonic words; tolerate string or
+    // string[].)
     const brewed = MeshWallet.brew();
     const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
     const wallet = new MeshWallet({
@@ -101,10 +107,10 @@ async function confirmed(
     });
     await wallet.init();
     const address = await wallet.getChangeAddress();
+    const { pubKeyHash } = deserializeAddress(address);
 
-    // Fund from the faucet: a small UTxO usable as collateral + a large one to
-    // spend. NOTE: Yaci's topup amount is in ADA, not lovelace. Wait until both
-    // UTxOs are indexed before building a transaction.
+    // Fund from the faucet: a small UTxO usable as collateral + a large one
+    // to spend. NOTE: Yaci's topup amount is in ADA, not lovelace.
     await provider.addressTopup(address, "10"); // 10 ADA (collateral)
     await provider.addressTopup(address, "10000"); // 10,000 ADA (funds)
     await poll(
@@ -112,29 +118,53 @@ async function confirmed(
       (utxos) => utxos.length >= 2,
     );
 
-    const contract = new GiftCardContract({
+    const contract = new TreasuryContract({
       fetcher: provider,
       submitter: provider,
       wallet,
       networkId: 0,
+      network: "preview",
     });
 
-    // Create: mint a unique token and lock 5 ADA at the redeem script address.
+    // Create: lock 100 ADA, single signer (this wallet), 10 ADA per day.
     const createTx = await contract.signAndSubmit(
-      await contract.createGiftCard("IntegrationGift", [
-        { unit: "lovelace", quantity: "5000000" },
-      ]),
+      await contract.createTreasury(100_000_000n, {
+        signers: [pubKeyHash],
+        threshold: 1,
+        limit: 10_000_000n,
+        windowLength: 86_400_000n,
+      }),
     );
     await confirmed(provider, createTx);
 
-    const giftUtxo = await contract.getGiftCardUtxo(createTx);
-    expect(giftUtxo, "the create tx should produce a gift-card UTxO").toBeDefined();
+    const treasuryUtxo = await contract.getTreasuryUtxo(createTx);
+    expect(treasuryUtxo, "the create tx should produce a treasury UTxO").toBeDefined();
+    expect(datumFromUtxo(treasuryUtxo!).spent).toBe(0n);
 
-    // Redeem: burn the token and release the locked assets back to the wallet.
-    const redeemTx = await contract.signAndSubmit(
-      await contract.redeemGiftCard(giftUtxo!),
+    // Spend 5 ADA (inside the 10 ADA window limit) back to the wallet.
+    const spendTx = await contract.signAndSubmit(
+      await contract.spendTreasury({
+        treasuryUtxo: treasuryUtxo!,
+        amount: 5_000_000n,
+        recipientAddress: address,
+        approvingSigners: [pubKeyHash],
+      }),
     );
-    await confirmed(provider, redeemTx);
-    expect(redeemTx).toMatch(/^[0-9a-f]{64}$/);
+    await confirmed(provider, spendTx);
+
+    const nextUtxo = await contract.getTreasuryUtxo(spendTx);
+    expect(nextUtxo, "the spend tx should return a continuing UTxO").toBeDefined();
+    expect(datumFromUtxo(nextUtxo!).spent).toBe(5_000_000n);
+
+    // Close: drain the remainder.
+    const closeTx = await contract.signAndSubmit(
+      await contract.closeTreasury({
+        treasuryUtxo: nextUtxo!,
+        destinationAddress: address,
+        approvingSigners: [pubKeyHash],
+      }),
+    );
+    await confirmed(provider, closeTx);
+    expect(closeTx).toMatch(/^[0-9a-f]{64}$/);
   }, 180_000);
 });
