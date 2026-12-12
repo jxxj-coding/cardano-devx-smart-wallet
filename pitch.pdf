@@ -1,0 +1,99 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Length 4026 >>
+stream
+BT /F2 26 Tf 56 742 Td (Treasury) Tj ET
+BT /F1 11 Tf 56 708 Td (A multisig wallet with a per-period spend limit for Cardano teams) Tj ET
+BT /F1 11 Tf 56 692 Td (Team Muse - Justin Harris - Cardano DevX Hackathon, December 2026) Tj ET
+BT /F2 13 Tf 56 662 Td (The problem) Tj ET
+BT /F1 10.5 Tf 56 642 Td (Small teams hold shared funds on Cardano with two bad options. A single hot key means one) Tj ET
+BT /F1 10.5 Tf 56 627 Td (compromise drains everything. A plain multisig is better, but any threshold quorum can still) Tj ET
+BT /F1 10.5 Tf 56 612 Td (move the entire balance in one transaction - a fat-fingered amount, a rushed approval, or a) Tj ET
+BT /F1 10.5 Tf 56 597 Td (rogue quorum has no brake. Contributor payouts have the same shape: lump sums paid up front,) Tj ET
+BT /F1 10.5 Tf 56 582 Td (with no schedule and no recovery if a contributor disappears.) Tj ET
+BT /F2 13 Tf 56 558 Td (The product) Tj ET
+BT /F1 10.5 Tf 56 538 Td (Treasury is a team wallet with a guardrail: M-of-N multisig approval plus a hard on-chain) Tj ET
+BT /F1 10.5 Tf 56 523 Td (spend limit per time window. A 2-of-3 treasury might allow at most 10,000 ADA out per 30) Tj ET
+BT /F1 10.5 Tf 56 508 Td (days. Routine operations proceed as normal, but no single transaction can exceed the) Tj ET
+BT /F1 10.5 Tf 56 493 Td (window's remaining allowance. Moving everything at once requires an explicit, threshold-) Tj ET
+BT /F1 10.5 Tf 56 478 Td (signed close - a deliberate, visible act, not a side effect of a routine spend.) Tj ET
+BT /F1 10.5 Tf 56 460 Td (Contributor payouts compose with the same idea: instead of a lump sum, funds lock into a) Tj ET
+BT /F1 10.5 Tf 56 445 Td (linear vesting schedule \(ContractsLibrary's vesting contract, used as-is\) and unlock over) Tj ET
+BT /F1 10.5 Tf 56 430 Td (time, with unvested remainders recoverable by the team.) Tj ET
+BT /F2 13 Tf 56 406 Td (How it works) Tj ET
+BT /F1 10.5 Tf 70 386 Td (- One Aiken spending validator holds funds in a single UTxO; the inline datum carries) Tj ET
+BT /F1 10.5 Tf 70 371 Td (  signers, threshold, limit, window length, window anchor, and amount already spent this) Tj ET
+BT /F1 10.5 Tf 70 356 Td (  window.) Tj ET
+BT /F1 10.5 Tf 70 338 Td (- Spend: threshold of listed signers must sign; amount must fit the window's remaining) Tj ET
+BT /F1 10.5 Tf 70 323 Td (  limit \(windows roll by whole multiples\); exactly one treasury input; no minting; the) Tj ET
+BT /F1 10.5 Tf 70 308 Td (  remainder returns to the script with an updated datum, every policy field byte-) Tj ET
+BT /F1 10.5 Tf 70 293 Td (  identical. Transaction validity is pinned inside the accounting window, so a spend) Tj ET
+BT /F1 10.5 Tf 70 278 Td (  cannot be pre-signed in one window and executed in the next to double-dip the limit.) Tj ET
+BT /F1 10.5 Tf 70 260 Td (- Close: the same threshold drains the wallet - the deliberate escape hatch for signer) Tj ET
+BT /F1 10.5 Tf 70 245 Td (  migration or wind-down.) Tj ET
+BT /F1 10.5 Tf 70 227 Td (- Off-chain MeshJS builders mirror the validator's rules client-side \(window accounting,) Tj ET
+BT /F1 10.5 Tf 70 212 Td (  config validation\) so invalid transactions fail before submission. One command, `just) Tj ET
+BT /F1 10.5 Tf 70 197 Td (  frontend`, shows live treasury state on preprod with no API key.) Tj ET
+BT /F1 10.5 Tf 56 179 Td (Verified by 13 on-chain Aiken tests \(including datum-tampering, over-limit, below-threshold,) Tj ET
+BT /F1 10.5 Tf 56 164 Td (and double-input rejections\) and 34 off-chain unit tests. Built with cardano-init; vesting) Tj ET
+BT /F1 10.5 Tf 56 149 Td (composed from ContractsLibrary.) Tj ET
+BT /F2 13 Tf 56 117 Td (Business model) Tj ET
+BT /F1 10.5 Tf 56 97 Td (Treasury is infrastructure for the long tail of Cardano teams: DAOs, grant-funded projects,) Tj ET
+BT /F1 10.5 Tf 56 82 Td (and open-source collectives that need shared custody without enterprise tooling. The core) Tj ET
+BT /F1 10.5 Tf 56 67 Td (validator stays open source - trust demands it. Revenue comes from the hosted layer teams) Tj ET
+endstream
+endobj
+4 0 obj
+<< /Length 1532 >>
+stream
+BT /F1 10.5 Tf 56 742 Td (actually pay for: a co-signing dashboard with approval workflows and notifications, policy) Tj ET
+BT /F1 10.5 Tf 56 727 Td (templates \(payroll, grants, operations\), accounting exports, and a small per-treasury) Tj ET
+BT /F1 10.5 Tf 56 712 Td (subscription for teams above a balance threshold. A future option is a protocol fee on) Tj ET
+BT /F1 10.5 Tf 56 697 Td (vesting creation, kept at zero until usage proves value.) Tj ET
+BT /F2 13 Tf 56 673 Td (Roadmap) Tj ET
+BT /F1 10.5 Tf 70 653 Td (- Now: preprod deployment and public demo \(deployment script ships in the repo; awaiting) Tj ET
+BT /F1 10.5 Tf 70 638 Td (  test ADA\), reference-script publication to cut spend fees.) Tj ET
+BT /F1 10.5 Tf 70 620 Td (- Next: browser frontend with CIP-30 co-signing, native-token support, per-signer sub-) Tj ET
+BT /F1 10.5 Tf 70 605 Td (  limits, signer rotation via a threshold-signed update redeemer.) Tj ET
+BT /F1 10.5 Tf 70 587 Td (- Then: independent audit, mainnet launch, hosted dashboard beta with design-partner teams) Tj ET
+BT /F1 10.5 Tf 70 572 Td (  from the Cardano grant ecosystem.) Tj ET
+BT /F2 13 Tf 56 548 Td (The ask) Tj ET
+BT /F1 10.5 Tf 56 528 Td (We are looking for feedback from teams who hold shared funds today, and for the Cardano) Tj ET
+BT /F1 10.5 Tf 56 513 Td (Foundation path to take a guardrailed treasury from hackathon prototype to audited mainnet) Tj ET
+BT /F1 10.5 Tf 56 498 Td (infrastructure. The code, specification, and tests are public in the submission repository.) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 3 0 R >>
+endobj
+6 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 4 0 R >>
+endobj
+7 0 obj
+<< /Type /Pages /Kids [5 0 R 6 0 R] /Count 2 >>
+endobj
+8 0 obj
+<< /Type /Catalog /Pages 7 0 R >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000079 00000 n 
+0000000154 00000 n 
+0000004232 00000 n 
+0000005816 00000 n 
+0000005952 00000 n 
+0000006088 00000 n 
+0000006151 00000 n 
+trailer
+<< /Size 9 /Root 8 0 R >>
+startxref
+6200
+%%EOF
