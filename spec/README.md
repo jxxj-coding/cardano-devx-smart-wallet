@@ -21,5 +21,5 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`giftcard.md`](giftcard.md): the gift-card example protocol shipped with the
-  generated project. Replace it with your own protocol's spec.
+- [`treasury.md`](treasury.md): the multisig treasury wallet with a
+  per-period spend limit — datum, redeemers, rules, and invariants.
